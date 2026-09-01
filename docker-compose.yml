@@ -1,0 +1,64 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-doc_intelligence}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Ollama is expected to already be installed and running natively on the
+  # host machine (see README) — not containerized, so it keeps GPU/Metal
+  # acceleration. This job just makes sure the model the app needs is
+  # pulled into that host Ollama before the app starts.
+  model-init:
+    image: curlimages/curl:latest
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until curl -sf http://host.docker.internal:11434/api/tags > /dev/null; do
+          echo "Waiting for Ollama on the host...";
+          sleep 2;
+        done
+        curl -f -X POST http://host.docker.internal:11434/api/pull \
+          -H "Content-Type: application/json" \
+          -d "{\"name\": \"$$OLLAMA_MODEL\"}"
+        curl -f -X POST http://host.docker.internal:11434/api/pull \
+          -H "Content-Type: application/json" \
+          -d "{\"name\": \"$$EMBEDDING_MODEL\"}"
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      model-init:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_BASEURL: db:5432
+      DB_NAME: ${DB_NAME:-doc_intelligence}
+      OLLAMA_HOST: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+    ports:
+      - "8000:8000"
+
+volumes:
+  db_data:

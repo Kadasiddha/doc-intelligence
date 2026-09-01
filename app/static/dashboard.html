@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AI Document Intelligence</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --card-bg: #ffffff;
+    --text: #1a1a1a;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --danger: #dc2626;
+    --ok: #059669;
+    --warn: #d97706;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111318;
+      --card-bg: #1a1d24;
+      --text: #f2f2f2;
+      --muted: #9aa1ac;
+      --border: #2a2e37;
+      --accent: #60a5fa;
+      --accent-soft: #1e293b;
+      --danger: #f87171;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    padding: 1.25rem 2rem;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  header h1 { font-size: 1.2rem; margin: 0; }
+  nav {
+    display: flex;
+    gap: 0.25rem;
+    padding: 0 2rem;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  nav button {
+    background: none;
+    border: none;
+    color: var(--muted);
+    padding: 0.85rem 1rem;
+    font-size: 0.9rem;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+  }
+  nav button.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+  main { padding: 1.5rem 2rem 3rem; max-width: 1200px; margin: 0 auto; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  h2 { font-size: 1rem; margin: 0 0 0.75rem; color: var(--muted); }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .stat {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem;
+  }
+  .stat .value { font-size: 1.6rem; font-weight: 600; }
+  .stat .label { color: var(--muted); font-size: 0.85rem; margin-top: 0.25rem; }
+  .charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem;
+    overflow-x: auto;
+    margin-bottom: 1.5rem;
+  }
+  input, textarea, select {
+    padding: 0.55rem 0.7rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+  textarea { width: 100%; min-height: 90px; resize: vertical; }
+  button.btn {
+    padding: 0.55rem 1rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.85rem;
+  }
+  button.btn.primary { background: var(--accent); color: white; border-color: var(--accent); }
+  button.btn:disabled { opacity: 0.5; cursor: default; }
+  button.btn.small { padding: 0.3rem 0.6rem; font-size: 0.78rem; }
+  #askForm { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+  #question { flex: 1; }
+  #answer { white-space: pre-wrap; line-height: 1.5; }
+  #answer .documents { color: var(--muted); font-size: 0.85rem; margin-top: 0.75rem; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; }
+  tr:hover td { background: var(--accent-soft); }
+  .badge {
+    display: inline-block;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); }
+  .badge.warn { color: var(--warn); }
+  .badge.danger { color: var(--danger); }
+  .row-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+  .upload-bar { display: flex; gap: 0.6rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+  .muted { color: var(--muted); }
+  .form-row { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.6rem; align-items: center; }
+  .form-row input, .form-row select { flex: 1; min-width: 160px; }
+
+  pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--bg);
+    padding: 0.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    font-size: 0.8rem;
+  }
+  .page-nav { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AI Document Intelligence</h1>
+  <span class="muted" id="statusPing">●</span>
+</header>
+
+<nav>
+  <button class="tab-btn active" data-tab="dashboard">Dashboard</button>
+  <button class="tab-btn" data-tab="documents">Documents</button>
+  <button class="tab-btn" data-tab="detail">Document Detail</button>
+  <button class="tab-btn" data-tab="ask">Ask</button>
+</nav>
+
+<main>
+
+  <!-- DASHBOARD TAB -->
+  <section class="tab active" id="tab-dashboard">
+    <div class="stats" id="stats"></div>
+    <div class="charts">
+      <div class="card">
+        <h2>Documents by processing stage</h2>
+        <canvas id="stageChart"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- DOCUMENTS TAB -->
+  <section class="tab" id="tab-documents">
+    <div class="card">
+      <h2>Upload a document</h2>
+      <div class="upload-bar">
+        <input type="file" id="fileInput" accept=".pdf,.jpeg,.jpg,.png">
+        <button class="btn primary" id="uploadBtn">Upload</button>
+        <span class="muted" id="uploadStatus"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
+        <h2 style="margin:0;">Documents</h2>
+        <button class="btn small" id="refreshDocsBtn">Refresh</button>
+      </div>
+      <table id="docsTable">
+        <thead>
+          <tr>
+            <th>Name</th><th>Stage</th><th>Pages</th><th>Created</th><th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="docsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ASK TAB -->
+  <section class="tab" id="tab-ask">
+    <div class="card">
+      <h2>Ask a question about your documents</h2>
+      <div class="form-row">
+        <select id="askSources" multiple style="min-height:80px;"></select>
+      </div>
+      <span class="muted" id="askSourcesHint">Select at least one source document above.</span>
+      <form id="askForm" style="margin-top:0.75rem;">
+        <input id="question" type="text" placeholder="e.g. What is Phase 3 about?" required>
+        <button type="submit" class="btn primary" id="askButton">Ask</button>
+      </form>
+      <div id="answer"></div>
+    </div>
+  </section>
+
+  <!-- DOCUMENT DETAIL TAB -->
+  <section class="tab" id="tab-detail">
+    <div class="card" id="detailEmpty">
+      <p class="muted">Click "View" on a document in the Documents tab to see it here.</p>
+    </div>
+    <div id="detailContent" style="display:none;">
+      <div class="card">
+        <h2 id="detailTitle" style="color:var(--text); font-size:1.1rem;">Document</h2>
+        <div class="page-nav">
+          <button class="btn small" id="pagePrev">&larr;</button>
+          <span class="muted" id="pageLabel">Page 1</span>
+          <button class="btn small" id="pageNext">&rarr;</button>
+        </div>
+        <pre id="markdownContent">Loading...</pre>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const API = "";
+let currentDocPages = [];
+let currentPageIndex = 0;
+
+// ---------- tab switching ----------
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    if (btn.dataset.tab === "dashboard") loadSummary();
+    if (btn.dataset.tab === "documents") loadDocuments();
+    if (btn.dataset.tab === "ask") loadAskSources();
+  });
+});
+
+async function pingServer() {
+  const el = document.getElementById("statusPing");
+  try {
+    const res = await fetch("/");
+    el.style.color = res.ok ? "var(--ok)" : "var(--danger)";
+    el.title = res.ok ? "API reachable" : "API returned an error";
+  } catch {
+    el.style.color = "var(--danger)";
+    el.title = "API unreachable";
+  }
+}
+
+// ---------- dashboard ----------
+let stageChart;
+async function loadSummary() {
+  const res = await fetch("/analytics/summary");
+  if (!res.ok) return;
+  const data = await res.json();
+
+  const stats = document.getElementById("stats");
+  stats.innerHTML = `
+    <div class="stat"><div class="value">${data.total_documents}</div><div class="label">Total documents</div></div>
+    <div class="stat"><div class="value">${data.average_pages_per_document}</div><div class="label">Avg pages / document</div></div>
+    <div class="stat"><div class="value">${(data.extraction_success_rate * 100).toFixed(1)}%</div><div class="label">Extraction success rate</div></div>
+    <div class="stat"><div class="value">${data.documents_last_30_days}</div><div class="label">Documents (last 30 days)</div></div>
+  `;
+
+  const palette = ["#2563eb", "#60a5fa", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6"];
+
+  if (stageChart) stageChart.destroy();
+  stageChart = new Chart(document.getElementById("stageChart"), {
+    type: "bar",
+    data: {
+      labels: Object.keys(data.documents_by_stage),
+      datasets: [{ data: Object.values(data.documents_by_stage), backgroundColor: palette[0] }],
+    },
+    options: { plugins: { legend: { display: false } }, responsive: true },
+  });
+}
+
+// ---------- documents ----------
+function stageBadgeClass(stage) {
+  if (stage === "MARKDOWN_EXTRACTED") return "ok";
+  if (stage === "UPLOADED") return "";
+  return "warn";
+}
+
+async function loadDocuments() {
+  const res = await fetch("/documents");
+  const docs = await res.json();
+  const body = document.getElementById("docsBody");
+  body.innerHTML = "";
+  for (const doc of docs) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${escapeHtml(doc.document_name)}</td>
+      <td><span class="badge ${stageBadgeClass(doc.process_stage)}">${doc.process_stage}</span></td>
+      <td>${doc.total_page_number ?? "—"}</td>
+      <td class="muted">${new Date(doc.create_date).toLocaleString()}</td>
+      <td class="row-actions">
+        <button class="btn small" data-action="pages" data-id="${doc.document_id}">Pages</button>
+        <button class="btn small" data-action="markdown" data-id="${doc.document_id}">Markdown</button>
+        <button class="btn small" data-action="view" data-id="${doc.document_id}" data-name="${escapeHtml(doc.document_name)}">View</button>
+      </td>
+    `;
+    body.appendChild(tr);
+  }
+}
+
+document.getElementById("refreshDocsBtn").addEventListener("click", loadDocuments);
+
+document.getElementById("docsBody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.action;
+
+  if (action === "view") {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    document.querySelector('.tab-btn[data-tab="detail"]').classList.add("active");
+    document.getElementById("tab-detail").classList.add("active");
+    openDocDetail(id, btn.dataset.name);
+    return;
+  }
+
+  const endpoints = {
+    pages: { method: "POST", url: `/documents/${id}/pages` },
+    markdown: { method: "POST", url: `/documents/${id}/markdown` },
+  };
+  const ep = endpoints[action];
+  btn.disabled = true;
+  const original = btn.textContent;
+  btn.textContent = "…";
+  try {
+    const res = await fetch(ep.url, { method: ep.method });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(`${action} failed: ${err.detail || res.status}`);
+    }
+    await loadDocuments();
+  } catch (err) {
+    alert(`${action} failed: ${err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+});
+
+document.getElementById("uploadBtn").addEventListener("click", async () => {
+  const input = document.getElementById("fileInput");
+  const status = document.getElementById("uploadStatus");
+  if (!input.files.length) { status.textContent = "Choose a file first."; return; }
+  const fd = new FormData();
+  fd.append("file", input.files[0]);
+  status.textContent = "Uploading...";
+  try {
+    const res = await fetch("/documents", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      status.textContent = data.detail || "Upload failed.";
+      return;
+    }
+    status.textContent = `Uploaded: ${data.filename}`;
+    input.value = "";
+    loadDocuments();
+  } catch (err) {
+    status.textContent = "Upload failed: " + err;
+  }
+});
+
+// ---------- document detail tab ----------
+async function openDocDetail(id, name) {
+  document.getElementById("detailEmpty").style.display = "none";
+  document.getElementById("detailContent").style.display = "block";
+  document.getElementById("detailTitle").textContent = name;
+  document.getElementById("markdownContent").textContent = "Loading...";
+  currentDocPages = [];
+  currentPageIndex = 0;
+
+  try {
+    const res = await fetch(`/documents/${id}/pages`);
+    currentDocPages = res.ok ? await res.json() : [];
+  } catch { currentDocPages = []; }
+  renderPage();
+}
+
+function renderPage() {
+  const label = document.getElementById("pageLabel");
+  const content = document.getElementById("markdownContent");
+  if (!currentDocPages.length) {
+    label.textContent = "No pages";
+    content.textContent = "No pages created yet — click \"Pages\" then \"Markdown\" first.";
+    return;
+  }
+  const page = currentDocPages[currentPageIndex];
+  label.textContent = `Page ${page.page_number} of ${currentDocPages.length}`;
+  content.textContent = page.page_markdown || "(empty)";
+}
+
+document.getElementById("pagePrev").addEventListener("click", () => {
+  if (currentPageIndex > 0) { currentPageIndex--; renderPage(); }
+});
+document.getElementById("pageNext").addEventListener("click", () => {
+  if (currentPageIndex < currentDocPages.length - 1) { currentPageIndex++; renderPage(); }
+});
+
+// ---------- ask ----------
+async function loadAskSources() {
+  const res = await fetch("/documents");
+  const docs = await res.json();
+  const select = document.getElementById("askSources");
+  const sources = docs.filter(d => d.process_stage === "MARKDOWN_EXTRACTED");
+  select.innerHTML = sources.map(d => `<option value="${d.document_id}">${escapeHtml(d.document_name)}</option>`).join("");
+  document.getElementById("askSourcesHint").textContent = sources.length
+    ? "Select at least one source document above."
+    : "No documents have extracted markdown yet — process one in the Documents tab first.";
+}
+
+document.getElementById("askForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = document.getElementById("question").value;
+  const documentIds = Array.from(document.getElementById("askSources").selectedOptions).map(o => o.value);
+  const button = document.getElementById("askButton");
+  const answerBox = document.getElementById("answer");
+
+  if (!documentIds.length) {
+    answerBox.textContent = "Select at least one source document above.";
+    return;
+  }
+
+  button.disabled = true;
+  answerBox.textContent = "Thinking...";
+
+  try {
+    const res = await fetch("/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, document_ids: documentIds }),
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      answerBox.textContent = data.detail || "Something went wrong.";
+      return;
+    }
+
+    const citations = (data.citations || []).length
+      ? `Sources: ${data.citations.map(c => `[${c.citation_number}] ${c.document_name}, p.${c.page_number}`).join("  ·  ")}`
+      : "";
+    answerBox.innerHTML = `<div>${escapeHtml(data.answer)}</div><div class="documents">${escapeHtml(citations)}</div>`;
+  } catch (err) {
+    answerBox.textContent = "Request failed: " + err;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// ---------- utils ----------
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, m => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[m]));
+}
+
+// ---------- init ----------
+pingServer();
+setInterval(pingServer, 15000);
+loadSummary();
+</script>
+</body>
+</html>
