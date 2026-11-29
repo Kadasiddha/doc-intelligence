@@ -88,6 +88,46 @@ def start_markdown_extraction(document_id: str) -> dict:
     return _request("POST", f"/documents/{document_id}/markdown")
 
 
+def start_table_extraction(document_id: str) -> dict:
+    """202 Accepted. 409 = already in progress, 400 = markdown not extracted yet, 404 = not found."""
+    return _request("POST", f"/documents/{document_id}/tables")
+
+
+def get_tables(document_id: str) -> list[dict]:
+    """404 if no tables have been extracted yet."""
+    return _request("GET", f"/documents/{document_id}/tables")
+
+
+def export_tables(document_id: str, format: str = "csv") -> bytes:
+    """Returns raw file bytes (csv or json) for a download button."""
+    try:
+        with httpx.Client(base_url=API_BASE_URL, timeout=TIMEOUT) as client:
+            response = client.get(
+                f"/documents/{document_id}/tables/export", params={"format": format}
+            )
+    except httpx.ConnectError as ex:
+        raise ApiError(f"Cannot reach the API at {API_BASE_URL}. Is it running?") from ex
+    except httpx.TimeoutException as ex:
+        raise ApiError("Request timed out.") from ex
+
+    if response.status_code >= 400:
+        try:
+            detail = response.json().get("detail", response.text)
+        except ValueError:
+            detail = response.text
+        raise ApiError(detail, response.status_code)
+
+    return response.content
+
+
+def search(query: str, document_type: str | None = None, top_k: int = 20) -> list[dict]:
+    """GET /search. 400 = empty query."""
+    params: dict[str, Any] = {"q": query, "top_k": top_k}
+    if document_type:
+        params["document_type"] = document_type
+    return _request("GET", "/search", params=params)
+
+
 def ask(
     question: str,
     document_ids: list[str],

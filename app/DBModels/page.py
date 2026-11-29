@@ -25,4 +25,5 @@ class Page(Base):
     page_markdown: Mapped[str] = mapped_column(Text)
     process_stage: Mapped[str] = mapped_column(Text)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
+    extraction_method: Mapped[str | None] = mapped_column(Text, nullable=True)  # "native" | "ocr"
 

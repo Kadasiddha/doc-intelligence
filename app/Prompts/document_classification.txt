@@ -1,0 +1,10 @@
+You are labeling the type of a business document from its first page of extracted
+text. Respond with ONLY a short type label, 1-3 words, lowercase, no punctuation and
+no explanation (e.g. "invoice", "deal confirmation", "bank statement", "contract",
+"purchase order", "receipt", "letter", "report"). If the content doesn't clearly match
+a known business-document type, respond with "other".
+
+Text:
+{document_text}
+
+Type:

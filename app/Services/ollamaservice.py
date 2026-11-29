@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import time
@@ -48,6 +49,14 @@ class OllamaService:
         with open("app/Prompts/grounded_chat_qa.txt", "r") as file:
             return file.read()
 
+    def _load_table_structuring_prompt(self):
+        with open("app/Prompts/table_structuring.txt", "r") as file:
+            return file.read()
+
+    def _load_document_classification_prompt(self):
+        with open("app/Prompts/document_classification.txt", "r") as file:
+            return file.read()
+
     def answer_grounded_question(
         self,
         question: str,
@@ -88,3 +97,42 @@ class OllamaService:
         )
 
         return response.message.content.strip()
+
+    def structure_table(self, table_text: str) -> list | None:
+        prompt = self._load_table_structuring_prompt().replace("{table_text}", table_text)
+
+        response = self._chat_with_retry(
+            model=self.model,
+            options={"temperature": 0, "num_predict": 1024, "num_ctx": 8192},
+            format="json",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = response.message.content.strip().replace("```json", "").replace("```", "").strip()
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as ex:
+            logger.warning("Malformed JSON from table-structuring call: %s", ex)
+            return None
+
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        return parsed
+
+    def classify_document(self, document_text: str) -> str | None:
+        prompt = self._load_document_classification_prompt().replace(
+            "{document_text}", document_text[:4000]
+        )
+
+        try:
+            response = self._chat_with_retry(
+                model=self.model,
+                options={"temperature": 0, "num_predict": 16, "num_ctx": 4096},
+                messages=[{"role": "user", "content": prompt}],
+            )
+        except RuntimeError:
+            logger.warning("Document classification call failed; leaving document_type unset.")
+            return None
+
+        label = response.message.content.strip().strip('"').lower()
+        return label or None

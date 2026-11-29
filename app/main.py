@@ -1,8 +1,10 @@
+import csv
+import io
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Response, BackgroundTasks
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -16,6 +18,7 @@ from app.Services.analyticsservice import AnalyticsService
 from app.Services.background import run_pipeline_step
 from app.Services.exceptions import (
     AlreadyInProgressError,
+    InvalidPipelineStateError,
     PdfPasswordRequiredError,
     UnsupportedFileTypeError,
 )
@@ -168,6 +171,83 @@ def extract_markdown(document_id: UUID, background_tasks: BackgroundTasks):
         "document_id": document_id,
         "process_stage": "MARKDOWN_EXTRACTION_IN_PROGRESS"
     }
+
+
+@app.post("/documents/{document_id}/tables", status_code=202)
+def extract_tables(document_id: UUID, background_tasks: BackgroundTasks):
+    page_service = PageService()
+    try:
+        page_service.start_table_extraction(document_id)
+    except AlreadyInProgressError as ex:
+        raise HTTPException(status_code=409, detail=str(ex))
+    except InvalidPipelineStateError as ex:
+        raise HTTPException(status_code=400, detail=str(ex))
+    except ValueError as ex:
+        raise not_found(ex)
+
+    background_tasks.add_task(
+        run_pipeline_step,
+        document_id,
+        "TABLES_EXTRACTION_FAILED",
+        lambda: page_service.extract_tables(document_id),
+    )
+    return {
+        "document_id": document_id,
+        "process_stage": "TABLES_EXTRACTION_IN_PROGRESS"
+    }
+
+
+@app.get("/documents/{document_id}/tables")
+def get_tables(document_id: UUID):
+    page_service = PageService()
+    try:
+        return page_service.get_tables(document_id)
+    except ValueError as ex:
+        raise not_found(ex)
+
+
+@app.get("/documents/{document_id}/tables/export")
+def export_tables(document_id: UUID, format: str = "json"):
+    page_service = PageService()
+    try:
+        tables = page_service.get_tables(document_id)
+    except ValueError as ex:
+        raise not_found(ex)
+
+    if format == "csv":
+        fieldnames = sorted({key for t in tables for key in t["fields"].keys()})
+        buffer = io.StringIO()
+        writer = csv.DictWriter(
+            buffer, fieldnames=["page_number", "table_index", "record_index", *fieldnames]
+        )
+        writer.writeheader()
+        for t in tables:
+            writer.writerow({
+                "page_number": t["page_number"],
+                "table_index": t["table_index"],
+                "record_index": t["record_index"],
+                **t["fields"],
+            })
+        buffer.seek(0)
+        return StreamingResponse(
+            buffer,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={document_id}_tables.csv"},
+        )
+
+    if format != "json":
+        raise HTTPException(status_code=400, detail="format must be 'json' or 'csv'")
+
+    return tables
+
+
+@app.get("/search")
+def search(q: str, document_type: str | None = None, top_k: int = 20):
+    service = AnalyticsService()
+    try:
+        return service.search(q, document_type=document_type, top_k=top_k)
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex))
 
 
 @app.get("/analytics/summary")

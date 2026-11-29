@@ -16,3 +16,4 @@ class Document(Base):
     document_bytes: Mapped[bytes] = mapped_column(LargeBinary)
     document_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     process_note: Mapped[str | None] = mapped_column(Text,nullable=True)
+    document_type: Mapped[str | None] = mapped_column(Text, nullable=True)

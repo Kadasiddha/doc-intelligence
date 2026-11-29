@@ -8,3 +8,8 @@ class UnsupportedFileTypeError(Exception):
 
 class AlreadyInProgressError(Exception):
     """Raised when a background pipeline step is already running for a document."""
+
+
+class InvalidPipelineStateError(Exception):
+    """Raised when a pipeline step is requested out of order (e.g. table extraction
+    before markdown extraction has completed)."""

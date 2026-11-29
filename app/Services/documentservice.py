@@ -1,9 +1,11 @@
 from app.DBModels.document import Document
+from app.DBModels.pagetable import PageTable
 from app.Configuration.DBSession import SessionLocal
 from app.Services.filetype import detect_filetype
 from app.Services.exceptions import UnsupportedFileTypeError
 import hashlib
-from sqlalchemy import select
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session
 from uuid import UUID
 
 class DocumentService:
@@ -53,7 +55,7 @@ class DocumentService:
             )
             if document is None:
                 raise ValueError("Document not found")
-            return self._to_dict(document)
+            return self._to_dict(session, document)
         finally:
             session.close()
 
@@ -63,11 +65,19 @@ class DocumentService:
             documents = session.scalars(
                 select(Document).order_by(Document.create_date.desc())
             ).all()
-            return [self._to_dict(document) for document in documents]
+            return [self._to_dict(session, document) for document in documents]
         finally:
             session.close()
 
-    def _to_dict(self, document: Document) -> dict:
+    def _needs_review(self, session: Session, document_id: UUID) -> bool:
+        return bool(session.scalar(
+            select(exists().where(
+                PageTable.document_id == document_id,
+                PageTable.validated.is_(False),
+            ))
+        ))
+
+    def _to_dict(self, session: Session, document: Document) -> dict:
         return {
             "document_id": document.document_id,
             "document_name": document.document_name,
@@ -75,6 +85,8 @@ class DocumentService:
             "process_stage": document.process_stage,
             "process_note": document.process_note,
             "document_hash": document.document_hash,
+            "document_type": document.document_type,
+            "needs_review": self._needs_review(session, document.document_id),
             "create_date": document.create_date,
             "update_date": document.update_date,
         }

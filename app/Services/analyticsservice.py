@@ -7,9 +7,23 @@ from sqlalchemy.orm import Session
 from app.Configuration.DBSession import SessionLocal
 from app.DBModels.document import Document
 from app.DBModels.page import Page
+from app.DBModels.pagetable import PageTable
 from app.Services.ollamaservice import OllamaService
 
 RECENT_WINDOW_DAYS = 30
+
+
+def _row_key(row) -> tuple:
+    return (
+        row.document_id,
+        row.page_number,
+        getattr(row, "table_index", None),
+        getattr(row, "record_index", None),
+    )
+
+
+def _row_text(row) -> str:
+    return row.page_markdown if hasattr(row, "page_markdown") else row.table_text
 
 
 class AnalyticsService:
@@ -48,7 +62,7 @@ class AnalyticsService:
             session.close()
 
     def _reciprocal_rank_fusion(
-        self, ranked_lists: list[list], key=lambda row: (row.document_id, row.page_number), k: int = 60
+        self, ranked_lists: list[list], key=_row_key, k: int = 60
     ) -> dict:
         scores: dict = {}
         for ranked in ranked_lists:
@@ -111,16 +125,59 @@ class AnalyticsService:
             )
             vector_rows = session.execute(vector_query).all()
 
-            if not fulltext_rows and not vector_rows:
+            table_fulltext_rank = func.ts_rank_cd(
+                func.to_tsvector("english", PageTable.table_text),
+                func.plainto_tsquery("english", question),
+            ).label("rank")
+            table_fulltext_query = (
+                select(
+                    PageTable.document_id,
+                    PageTable.page_number,
+                    PageTable.table_index,
+                    PageTable.record_index,
+                    PageTable.table_text,
+                    Document.document_name,
+                )
+                .join(Document, Document.document_id == PageTable.document_id)
+                .where(PageTable.document_id.in_(document_ids))
+                .where(
+                    func.to_tsvector("english", PageTable.table_text).op("@@")(
+                        func.plainto_tsquery("english", question)
+                    )
+                )
+                .order_by(desc(table_fulltext_rank))
+                .limit(top_k * 2)
+            )
+            table_fulltext_rows = session.execute(table_fulltext_query).all()
+
+            table_vector_query = (
+                select(
+                    PageTable.document_id,
+                    PageTable.page_number,
+                    PageTable.table_index,
+                    PageTable.record_index,
+                    PageTable.table_text,
+                    Document.document_name,
+                )
+                .join(Document, Document.document_id == PageTable.document_id)
+                .where(PageTable.document_id.in_(document_ids))
+                .where(PageTable.embedding.is_not(None))
+                .order_by(PageTable.embedding.cosine_distance(query_embedding))
+                .limit(top_k * 2)
+            )
+            table_vector_rows = session.execute(table_vector_query).all()
+
+            ranked_lists = [fulltext_rows, vector_rows, table_fulltext_rows, table_vector_rows]
+            if not any(ranked_lists):
                 return {
                     "answer": "Nothing in the selected sources matches this question.",
                     "citations": [],
                 }
 
-            fused_scores = self._reciprocal_rank_fusion([fulltext_rows, vector_rows])
+            fused_scores = self._reciprocal_rank_fusion(ranked_lists)
             candidates = {
-                (row.document_id, row.page_number): row
-                for row in [*fulltext_rows, *vector_rows]
+                _row_key(row): row
+                for row in [*fulltext_rows, *vector_rows, *table_fulltext_rows, *table_vector_rows]
             }
             ranked_keys = sorted(fused_scores, key=fused_scores.get, reverse=True)[:top_k]
             rows = [candidates[row_key] for row_key in ranked_keys]
@@ -131,7 +188,7 @@ class AnalyticsService:
                     "document_id": str(row.document_id),
                     "document_name": row.document_name,
                     "page_number": row.page_number,
-                    "text": row.page_markdown,
+                    "text": _row_text(row),
                 }
                 for i, row in enumerate(rows)
             ]
@@ -144,5 +201,100 @@ class AnalyticsService:
                     {k: v for k, v in s.items() if k != "text"} for s in snippets
                 ],
             }
+        finally:
+            session.close()
+
+    def search(
+        self,
+        query: str,
+        document_type: str | None = None,
+        top_k: int = 20,
+    ) -> list[dict]:
+        """Corpus-wide hybrid search (no pre-selected document_ids) -- returns ranked
+        pages/tables with snippets, not an LLM-generated answer. Distinct from
+        ask_grounded's cited Q&A over hand-picked sources."""
+        if not query or not query.strip():
+            raise ValueError("Search query cannot be empty.")
+
+        session: Session = SessionLocal()
+        try:
+            def type_filter(stmt):
+                return stmt.where(Document.document_type == document_type) if document_type else stmt
+
+            fulltext_rank = func.ts_rank_cd(
+                func.to_tsvector("english", Page.page_markdown),
+                func.plainto_tsquery("english", query),
+            ).label("rank")
+            fulltext_query = type_filter(
+                select(
+                    Page.document_id, Page.page_number, Document.document_name, Page.page_markdown,
+                )
+                .join(Document, Document.document_id == Page.document_id)
+                .where(
+                    func.to_tsvector("english", Page.page_markdown).op("@@")(
+                        func.plainto_tsquery("english", query)
+                    )
+                )
+            ).order_by(desc(fulltext_rank)).limit(top_k * 2)
+            fulltext_rows = session.execute(fulltext_query).all()
+
+            ollama_service = OllamaService()
+            query_embedding = ollama_service.embed_text(query)
+            vector_query = type_filter(
+                select(
+                    Page.document_id, Page.page_number, Document.document_name, Page.page_markdown,
+                )
+                .join(Document, Document.document_id == Page.document_id)
+                .where(Page.embedding.is_not(None))
+            ).order_by(Page.embedding.cosine_distance(query_embedding)).limit(top_k * 2)
+            vector_rows = session.execute(vector_query).all()
+
+            table_fulltext_rank = func.ts_rank_cd(
+                func.to_tsvector("english", PageTable.table_text),
+                func.plainto_tsquery("english", query),
+            ).label("rank")
+            table_fulltext_query = type_filter(
+                select(
+                    PageTable.document_id, PageTable.page_number, PageTable.table_index,
+                    PageTable.record_index, Document.document_name, PageTable.table_text,
+                )
+                .join(Document, Document.document_id == PageTable.document_id)
+                .where(
+                    func.to_tsvector("english", PageTable.table_text).op("@@")(
+                        func.plainto_tsquery("english", query)
+                    )
+                )
+            ).order_by(desc(table_fulltext_rank)).limit(top_k * 2)
+            table_fulltext_rows = session.execute(table_fulltext_query).all()
+
+            table_vector_query = type_filter(
+                select(
+                    PageTable.document_id, PageTable.page_number, PageTable.table_index,
+                    PageTable.record_index, Document.document_name, PageTable.table_text,
+                )
+                .join(Document, Document.document_id == PageTable.document_id)
+                .where(PageTable.embedding.is_not(None))
+            ).order_by(PageTable.embedding.cosine_distance(query_embedding)).limit(top_k * 2)
+            table_vector_rows = session.execute(table_vector_query).all()
+
+            ranked_lists = [fulltext_rows, vector_rows, table_fulltext_rows, table_vector_rows]
+            fused_scores = self._reciprocal_rank_fusion(ranked_lists)
+            candidates = {
+                _row_key(row): row
+                for row in [*fulltext_rows, *vector_rows, *table_fulltext_rows, *table_vector_rows]
+            }
+            ranked_keys = sorted(fused_scores, key=fused_scores.get, reverse=True)[:top_k]
+
+            return [
+                {
+                    "document_id": str(candidates[row_key].document_id),
+                    "document_name": candidates[row_key].document_name,
+                    "page_number": candidates[row_key].page_number,
+                    "table_index": getattr(candidates[row_key], "table_index", None),
+                    "record_index": getattr(candidates[row_key], "record_index", None),
+                    "snippet": _row_text(candidates[row_key])[:500],
+                }
+                for row_key in ranked_keys
+            ]
         finally:
             session.close()

@@ -1,0 +1,33 @@
+Below is a table with column headers and one or more data rows.
+
+Convert the data into JSON object(s), using the column headers as keys (snake_case).
+
+IMPORTANT: Sometimes one logical row is split across two physical rows in the table.
+For example, this input:
+
+Contract No Amount Purchased Amount Sold To You Exchange Rate Deal Date Value Date
+   32602362               USD                INR          90.06   28Nov25    30Mar26
+   32602362      5,000,000.00      450,300,000.00         90.06   28Nov25    30Mar26
+
+should be combined into ONE JSON object, not two, like this:
+
+[
+  {
+    "contract_no": "32602362",
+    "amount_purchased": "USD 5,000,000.00",
+    "amount_sold_to_you": "INR 450,300,000.00",
+    "exchange_rate": "90.06",
+    "deal_date": "28Nov25",
+    "value_date": "30Mar26"
+  }
+]
+
+Apply the same logic to the table below: if rows share the same Contract No (or other
+identifying value) and together contain a currency code in one row and a numeric amount
+in the same column in another row, merge them into one value like "USD 5,000,000.00".
+Do not invent new keys. Do not drop any column or value. Do not output duplicate rows.
+
+Table:
+{table_text}
+
+Respond with ONLY a JSON array of objects, no explanation, no markdown.

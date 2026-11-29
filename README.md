@@ -4,7 +4,7 @@ This is an Intelligent Document Processing (IDP) backend project I built to unde
 
 While working on enterprise applications, I realized that many business processes still depend on manually reading PDF documents and entering required details into other systems. I wanted to understand how this entire pipeline works under the hood, so I built this API from scratch.
 
-Instead of using a ready-made solution, I implemented every major step involved in an IDP pipeline—from PDF/Excel ingestion and page-by-page rendering to markdown extraction (native PDF text with a local OCR fallback) and grounded, cited Q&A over the results using a local LLM.
+Instead of using a ready-made solution, I implemented every major step involved in an IDP pipeline—from PDF/Excel ingestion and page-by-page rendering, through markdown extraction (native PDF text with a local OCR fallback) and structured table extraction, to corpus-wide search and grounded, cited Q&A over the results using a local LLM.
 
 ---
 
@@ -18,13 +18,23 @@ Currently, the project can:
 - Convert each PDF/image page into a high-resolution PNG image (for display in the UI).
 - Extract real markdown from each page — reads a PDF's native text layer directly
   when present (headings, bold, genuine tables, zero OCR misreads), and falls back
-  to local Tesseract OCR only for pages with no text layer (scanned PDFs, JPEG/PNG
+  to local PaddleOCR only for pages with no text layer (scanned PDFs, JPEG/PNG
   uploads) — no LLM call needed for this step either way.
-- Compute an embedding per page for hybrid search.
-- Read back documents, pages, and page images through the API.
+- Detect and extract structured tables per page (PaddleOCR + img2table), with a
+  deterministic path for key/value layouts, an LLM-assisted path for everything
+  else, and a validator that falls back to raw rows — flagged for review — rather
+  than ship data the LLM may have dropped or hallucinated.
+- Classify each document's type (invoice, statement, contract, ...) using the
+  same local LLM, best-effort.
+- Compute an embedding per page and per table for hybrid search.
+- Read back documents, pages, page images, and extracted tables through the API;
+  export a document's tables as CSV or JSON.
+- Search across the whole corpus (hybrid full-text + vector, no pre-selected
+  sources) for ranked pages/tables with snippets.
 - Answer natural-language questions as grounded, cited chat over hand-picked
   sources, using hybrid full-text + vector search fused with Reciprocal Rank
-  Fusion (RRF) — the only Q&A path, and the only place an LLM is called at all.
+  Fusion (RRF) over both page markdown and extracted table data — the only
+  place an LLM is called for text generation.
 - Show summary analytics on a small dashboard.
 
 ---
@@ -47,17 +57,27 @@ Generate High-Resolution PNG Images (PDF/Image only — for display in the UI)
       │
       ▼
 Extract Markdown
-  ├─ PDF/Image with a native text layer → read text directly (pymupdf4llm)
-  ├─ PDF/Image with no text layer (scanned) → Tesseract OCR fallback
+  ├─ PDF/Image with a native text layer → read text directly (pypdfium2)
+  ├─ PDF/Image with no text layer (scanned) → PaddleOCR fallback
   └─ Excel → direct conversion (sheet is already structured text)
       │
       ▼
-Compute Embedding (for hybrid search in Chat)
+Extract Tables (PDF/Image only — PaddleOCR + img2table, every page)
+  ├─ Key/value (2-column) layout → parsed directly, no LLM
+  ├─ Everything else → LLM-structured, validated against the source cells
+  └─ Validation fails → raw rows stored, flagged needs_review
       │
       ▼
-Ask questions any time via grounded, cited Chat
-(hybrid full-text + vector search, fused with RRF — the only LLM call in the
- whole pipeline; there's no separate structured-extraction step anymore)
+Classify Document Type (best-effort, local LLM)
+      │
+      ▼
+Compute Embeddings (page markdown + table text, for hybrid search)
+      │
+      ▼
+Search the corpus, or ask questions via grounded, cited Chat
+(hybrid full-text + vector search, fused with RRF, over both page markdown and
+ extracted tables — the only LLM calls are table structuring, classification,
+ and the Chat answer itself)
 ```
 
 ---
@@ -69,10 +89,11 @@ Language	Python 3
 Framework	FastAPI
 Database	PostgreSQL
 ORM	SQLAlchemy
-PDF Processing	PyMuPDF / pymupdf4llm
+PDF Processing	pypdfium2 (Apache-2.0 — chosen specifically to avoid pymupdf/pymupdf4llm's AGPL-3.0 licensing)
+OCR / Table Detection	PaddleOCR + img2table
 AI Runtime	Ollama
 Vector Search	pgvector
-Data Format	Markdown
+Data Format	Markdown + structured JSON
 
 ---
 
@@ -104,32 +125,37 @@ AI-Document-Intelligence-API/
 
 Before running this project, make sure the following software is installed on your machine.
 
-- Python 3 — only required if running manually (Option B below). If running via
-  Docker (Option A), the app container already pins Python 3.12 in the Dockerfile
-  and no local Python install is needed. Manual/venv setup here was developed and
-  tested with Python 3.14.6, but any reasonably recent Python 3.x should work.
+- Python 3 — 3.12 or 3.13 confirmed working (both the Docker image and native
+  testing used these). PaddleOCR officially supports up to 3.13; newer versions
+  are not guaranteed.
 - PostgreSQL **with the [pgvector](https://github.com/pgvector/pgvector) extension**
-  — only required if running manually; Docker (Option A) uses the
-  `pgvector/pgvector:pg16` image, which has it built in already. For a manual
-  Postgres install, follow pgvector's own install instructions for your OS (on
-  macOS via Homebrew: `brew install pgvector`), then the app creates the extension
-  in your database automatically on startup (`CREATE EXTENSION IF NOT EXISTS
-  vector`) — no manual SQL needed once the extension is installed on the server.
-- **Tesseract OCR** — only required if running manually; Docker installs it inside
-  the image automatically. On macOS: `brew install tesseract`. On Debian/Ubuntu:
-  `apt-get install tesseract-ocr`. Only used as a fallback for pages with no
-  native text layer (scanned PDFs, JPEG/PNG uploads) — most born-digital PDFs
-  never touch it.
+  — only required if running manually; Docker uses the `pgvector/pgvector:pg16`
+  image, which has it built in already. For a manual Postgres install, follow
+  pgvector's own install instructions for your OS (on macOS via Homebrew:
+  `brew install pgvector`), then the app creates the extension in your database
+  automatically on startup (`CREATE EXTENSION IF NOT EXISTS vector`) — no manual
+  SQL needed once the extension is installed on the server.
 - Ollama — developed and tested against `ollama version 0.32.13`; any reasonably
   recent version that supports the `qwen2.5:7b-instruct` and `nomic-embed-text` model
   families should work.
+
+> **Known issue — PaddleOCR crashes inside Docker on Apple Silicon.** PaddleOCR's
+> CPU inference engine reliably segfaults when run inside Docker Desktop's
+> ARM64 Linux VM on an M-series Mac (confirmed: deterministic, not a
+> concurrency or image-size issue — matches an open, unresolved upstream bug,
+> [PaddlePaddle/Paddle#76111](https://github.com/PaddlePaddle/Paddle/issues/76111),
+> in a nearly identical environment). The exact same OCR pipeline runs cleanly
+> **natively** on the same machine. If table extraction crashes the `app`
+> container, run the app manually (Option B) instead — table extraction has
+> been verified working end-to-end that way. Markdown extraction, Q&A, and
+> everything else work fine in Docker; this only affects the table-extraction
+> step specifically, and only on this platform combination.
 
 You can verify the installation using:
 
 ```bash
 python3 --version
 psql --version
-tesseract --version
 ollama --version
 ```
 
@@ -150,6 +176,9 @@ You can run the project either with Docker (Postgres + the app are containerized
 
 ## Option A: Run with Docker
 
+> See the known issue above if you're on an Apple Silicon Mac — table
+> extraction specifically crashes in this setup; everything else works.
+
 1. Install and start [Ollama](https://ollama.com) on your machine (`ollama serve`, or the desktop app).
 2. Copy `.env.example` to `.env` and adjust values if needed — the defaults work out of the box.
 3. Run:
@@ -163,6 +192,9 @@ This starts Postgres, pulls the required Ollama model (`OLLAMA_MODEL` in `.env`,
 ---
 
 ## Option B: Run manually
+
+This is the path to use if Docker hits the PaddleOCR crash described above —
+it's also the one actually used to verify table extraction end-to-end.
 
 ## 1. Clone the repository
 
@@ -205,23 +237,28 @@ This installs everything listed in `requirements.txt`:
 - `SQLAlchemy` — the ORM
 - `psycopg[binary]` — the PostgreSQL driver
 - `pydantic` — request/response models (comes with FastAPI, pinned explicitly)
-- `pymupdf` — PDF/image parsing and page rasterization
-- `pymupdf4llm` — markdown extraction: reads a PDF's native text layer directly
-  when present, and falls back to its own bundled Tesseract-based OCR (the
-  Tesseract binary itself is a separate system dependency — see Prerequisites)
-  for pages with no text layer
+- `pypdfium2` — PDF/image parsing, page rasterization, and native text
+  extraction (Apache-2.0 — replaces `pymupdf`/`pymupdf4llm`, which are
+  AGPL-3.0 and would obligate open-sourcing this app or buying a commercial
+  license to distribute)
+- `paddleocr` + `paddlepaddle` — OCR fallback (pages with no native text layer)
+  and the OCR engine `img2table` uses for table detection
+- `img2table` — detects tables on the rendered page image (bordered pass,
+  then a borderless fallback), independent of the text layer
+- `pandas` — table cleanup/reshaping before structuring
 - `openpyxl` — Excel (`.xlsx`) parsing
-- `pgvector` — SQLAlchemy `Vector` column type + distance operators for the Chat
-  tab's hybrid search
+- `pgvector` — SQLAlchemy `Vector` column type + distance operators for hybrid
+  search (page markdown and table text alike)
 - `ollama` — the Ollama Python SDK
 - `httpx` — used internally by the retry logic around Ollama calls
 - `python-dotenv` — loads `.env`
 - `python-multipart` — required by FastAPI for `multipart/form-data` file uploads
 
-`pymupdf4llm`'s layout-detection sub-dependency pulls in `numpy` and
-`onnxruntime` (~130MB combined) — noticeably heavier than the `pytesseract` it
-replaces, but this is what buys the native-text-layer path and real markdown
-table detection instead of flat OCR text.
+`paddleocr`/`paddlepaddle` pull in a genuinely heavy dependency tree (OpenCV,
+`pyarrow`, `polars`, and PaddlePaddle's own ~100MB+ wheel) — noticeably
+heavier than the Tesseract-based pipeline this replaces. That cost buys real
+structured table extraction (validated JSON, not just flattened text) instead
+of flat OCR text for scanned/complex pages.
 
 The Streamlit UI (step 7 below) has its own separate dependency list in
 `ui/requirements.txt` — just `streamlit` and `httpx` — kept out of the main
@@ -232,9 +269,17 @@ never imports.
 
 ## 4. Create the Database
 
-Create a PostgreSQL database for the project.
+Create a PostgreSQL database for the project — either a native install, or
+reuse Docker's Postgres by running just that service and exposing its port
+(this is the combination actually used to verify table extraction end-to-end,
+since it sidesteps the PaddleOCR-in-Docker issue above while still avoiding a
+native Postgres/pgvector install):
 
-For example:
+```bash
+docker compose up -d db   # publishes 5432:5432 so the native app can reach it
+```
+
+Otherwise, for a native install:
 
 ```sql
 CREATE DATABASE doc_intelligence;
@@ -453,12 +498,12 @@ progress and see the final result.
 
 - Validates the document is ready and not already being processed, then marks it
   `MARKDOWN_EXTRACTION_IN_PROGRESS` and schedules the extraction as a background task.
-- Re-opens the document's original bytes and runs `pymupdf4llm` over every page:
-  for pages with a native text layer (most born-digital PDFs), it reads the text
-  directly and reconstructs real markdown — headings, bold, bullet lists, genuine
-  tables — with no OCR and no misreads. For pages with no text layer (scanned PDFs,
-  JPEG/PNG uploads), it automatically falls back to local Tesseract OCR. No LLM
-  call either way. Stores the markdown for each page as soon as that page finishes
+- Re-opens the document's original bytes and reads every page: for pages with a
+  native text layer (most born-digital PDFs), `pypdfium2` reads the text
+  directly — fast, zero OCR misreads, but plain text rather than structured
+  markdown. For pages with no text layer (scanned PDFs, JPEG/PNG uploads), it
+  falls back to local PaddleOCR. No LLM call either way. Stores the markdown
+  for each page as soon as that page finishes
   (visible via `GET .../pages` while still running), and computes an embedding for
   it (used by the Chat tab's hybrid search).
 - On success, sets `process_stage` to `MARKDOWN_EXTRACTED`. On failure, sets it to
@@ -480,44 +525,98 @@ A `409` is returned instead if this document is already being processed.
 
 ---
 
-## 4. Read Back Results
+## 4. Extract Tables
+
+**POST** `/documents/{document_id}/tables`
+
+Runs after markdown extraction completes — detects and structures tables on
+every page (PDF/image documents only; Excel has nothing to detect tables on).
+
+### What it does
+
+- Requires the document to be at `MARKDOWN_EXTRACTED` (or retrying from
+  `TABLES_EXTRACTION_FAILED`); otherwise `400`.
+- For each page, runs PaddleOCR + img2table table detection (bordered pass,
+  then a borderless fallback), then structures each detected table: a 2-column
+  key/value layout is parsed directly (no LLM); everything else goes through
+  an LLM-structuring prompt, validated by confirming every original cell value
+  survives in the output. If validation fails, stores the raw rows instead and
+  flags the document `needs_review`.
+- Also runs a best-effort, local-LLM document-type classification once
+  extraction completes (never fails the pipeline stage on its own).
+- On success, sets `process_stage` to `TABLES_EXTRACTED`. On failure, sets it
+  to `TABLES_EXTRACTION_FAILED` with a `process_note`.
+
+### Returns — `202 Accepted`
+
+```json
+{
+  "document_id": "...",
+  "process_stage": "TABLES_EXTRACTION_IN_PROGRESS"
+}
+```
+
+**Known limitation:** table detection works well for data-dense tables with a
+real grid (invoices, deal confirmations, statements) but currently misses
+tables that use only thin horizontal rules with long, wrapped multi-line text
+per cell (common in academic/LaTeX-style documents) — img2table's detection
+algorithms don't recognize that layout as a table at all, so it's a detection
+gap rather than a validation failure (no `needs_review` flag — nothing is found
+to flag).
+
+---
+
+## 5. Read Back Results
 
 A few read-only endpoints exist so processing results can be inspected without querying the database directly:
 
 - **GET** `/documents` — list all documents, including `process_note` (diagnostic
-  detail for failed background steps).
+  detail for failed background steps), `document_type`, and `needs_review`.
 - **GET** `/documents/{document_id}` — a single document's metadata and status. This
-  is the endpoint to poll after triggering markdown extraction.
+  is the endpoint to poll after triggering markdown or table extraction.
 - **GET** `/documents/{document_id}/pages` — a document's pages and their markdown.
-  While markdown extraction is running in the background, this reflects progress
-  page-by-page.
+  While extraction is running in the background, this reflects progress
+  page-by-page; includes `extraction_method` (`native`/`ocr`) and `needs_review`.
 - **GET** `/documents/{document_id}/pages/{page_number}/image` — the raw PNG for one
   page. Excel-derived pages have no image (`404`) — their content only exists as
   markdown.
+- **GET** `/documents/{document_id}/tables` — every structured table record for a
+  document (`table_index`, `record_index`, `fields`, `extraction_method`,
+  `validated`). `404` if none have been extracted yet.
+- **GET** `/documents/{document_id}/tables/export?format=csv|json` — the same
+  data as a downloadable file.
 
 ---
 
-## 5. Analytics & Q&A
+## 6. Search & Analytics
 
+- **GET** `/search?q=...&document_type=...&top_k=20` — hybrid full-text + vector
+  search across every processed document's pages and tables, no pre-selected
+  sources required. Returns ranked snippets, not a generated answer — this is
+  discovery/lookup, distinct from `/ask`'s cited Q&A over hand-picked sources.
 - **GET** `/analytics/summary` — aggregate counts by processing stage, average pages per document, extraction success rate (documents that reached `MARKDOWN_EXTRACTED`), and documents processed in the last 30 days. All computed directly from the database, no LLM involved.
-- **POST** `/ask` — ask a natural-language question grounded in a hand-picked set of `document_ids` (required — this is the only Q&A mode). Retrieval is **hybrid**: Postgres full-text search (`ts_rank_cd`) and pgvector cosine-similarity search each run independently over the sources' page markdown, and the two ranked lists are fused with Reciprocal Rank Fusion (RRF) — so both exact-identifier matches and paraphrased/semantic matches are found, with per-answer citations back to the source page. Optionally pass `history` (prior turns) for follow-up questions. This is what powers the Streamlit UI's Chat tab, and the only place an LLM is called in the whole application.
+- **POST** `/ask` — ask a natural-language question grounded in a hand-picked set of `document_ids` (required — this is the only cited-chat mode). Retrieval is **hybrid**: Postgres full-text search (`ts_rank_cd`) and pgvector cosine-similarity search each run independently over the sources' page markdown *and* extracted table text, and all four ranked lists are fused with Reciprocal Rank Fusion (RRF) — so both exact-identifier matches and paraphrased/semantic matches are found, with per-answer citations back to the source page. Optionally pass `history` (prior turns) for follow-up questions. This is what powers the Streamlit UI's Chat tab.
 - **GET** `/dashboard` — a small HTML dashboard (stat tiles, charts, and a question box for `/ask`).
 
 ---
 
 ## A note on throughput
 
-Markdown extraction runs as a background task, so a slow document doesn't block
-the HTTP request or the rest of the API, and progress is visible by polling.
-It's fast either way it resolves: the native-text path (most born-digital PDFs)
-does no OCR and no LLM call at all, and the OCR-fallback path (scanned PDFs,
-JPEG/PNG uploads) is local Tesseract, also with no LLM call — a multi-page
-document typically finishes in a few seconds total either way (measured: 13
-pages in ~5 seconds).
+Both extraction steps run as background tasks, so a slow document doesn't
+block the HTTP request or the rest of the API, and progress is visible by
+polling. Markdown extraction is fast either way it resolves: the native-text
+path (most born-digital PDFs) does no OCR and no LLM call at all, and the
+OCR-fallback path (scanned PDFs, JPEG/PNG uploads) is local PaddleOCR, also
+with no LLM call — a multi-page document typically finishes in a few seconds
+total either way. Table extraction is considerably slower per page (PaddleOCR
+table detection plus, for non-key/value tables, an LLM-structuring call per
+table) — budget tens of seconds to a few minutes per page depending on how
+many tables a page has.
 
-With structured extraction removed, the only remaining LLM call in the whole
-application is the Chat tab's `POST /ask` — one call per question to generate
-the grounded answer. `OLLAMA_MODEL` is deliberately a small, text-only,
+The LLM is called in three places: table structuring (one call per non-key/value
+table during `POST .../tables`), document-type classification (one call per
+document, best-effort), and the Chat tab's `POST /ask` (one call per question
+to generate the grounded answer). `OLLAMA_MODEL` is deliberately a small, text-only,
 non-"thinking" instruct model (`qwen2.5:7b-instruct`) rather than a
 vision-capable or reasoning model — nothing in this app sends images to the
 LLM anymore, and a "thinking" model's internal chain-of-thought reasoning
@@ -545,12 +644,13 @@ When testing the project, call the APIs in the following order:
 1. Upload Document
 2. Create Pages *(PDF/JPEG/PNG only — Excel skips straight to step 3's end state)*
 3. Extract Markdown
+4. Extract Tables *(PDF/JPEG/PNG only — Excel has nothing to detect tables on)*
 
-That's the whole ingestion pipeline — there's no separate structured-extraction
-or setup step. Once a document reaches `MARKDOWN_EXTRACTED`, it's ready to
-include as a source in `POST /ask`.
+Once a document reaches `MARKDOWN_EXTRACTED`, it's already usable as a source in
+`POST /ask`; table extraction adds structured table data on top (searchable,
+exportable) but isn't required for Q&A to work.
 
-Once a few documents have gone through the pipeline, open `http://127.0.0.1:8000/dashboard` to see summary analytics and ask questions about them.
+Once a few documents have gone through the pipeline, open `http://127.0.0.1:8000/dashboard` to see summary analytics and ask questions about them, or use `GET /search` to look across everything at once.
 
 ---
 
@@ -573,14 +673,21 @@ The application currently supports:
 - Uploading PDF, image, or Excel documents.
 - Splitting PDFs/images into individual pages; converting Excel sheets straight to markdown.
 - Generating high-resolution PNG images for each PDF/image page (for display in the UI).
-- Extracting real markdown from each page — native PDF text layer when present, local Tesseract OCR fallback otherwise — no LLM call for this step either way.
-- Computing an embedding per page for hybrid search.
-- Reading back documents, pages, and page images via the API.
-- Answering natural-language questions as grounded, cited chat over hand-picked sources using hybrid full-text + vector (RRF) search — plus a small analytics dashboard.
-- A Streamlit web UI (`ui/`) for uploading, driving the pipeline with a single Extract action, and viewing the rendered markdown side-by-side with the source document — plus a chat tab, as an alternative to Swagger.
-- Running via Docker Compose (Postgres + the app; Ollama stays native on the host).
+- Extracting real markdown from each page — native PDF text layer when present (`pypdfium2`), local PaddleOCR fallback otherwise — no LLM call for this step either way.
+- Detecting and structuring tables per page (PaddleOCR + img2table), with a
+  deterministic key/value path, an LLM-structuring path with validation against
+  the source cells, and a safe raw-rows fallback flagged for review.
+- Best-effort document-type classification using the local LLM.
+- Computing an embedding per page and per table for hybrid search.
+- Reading back documents, pages, page images, and extracted tables via the API; exporting tables as CSV/JSON.
+- Searching across every processed document (hybrid full-text + vector, no pre-selected sources) for ranked pages/tables.
+- Answering natural-language questions as grounded, cited chat over hand-picked sources using hybrid full-text + vector (RRF) search over both page markdown and table data — plus a small analytics dashboard.
+- A Streamlit web UI (`ui/`) for uploading, driving the pipeline with a single Extract action, viewing rendered markdown/structured JSON side-by-side with the source document, searching, and chatting — as an alternative to Swagger.
+- Running via Docker Compose (Postgres + the app; Ollama stays native on the host) for everything except table extraction on Apple Silicon (see the known issue under Prerequisites) — or fully natively.
 
-The project will continue to evolve with improved extraction quality and further enhancements to the overall document processing workflow.
+The project will continue to evolve with improved table-detection coverage
+(currently misses non-grid, academic-style tables) and further enhancements
+to the overall document processing workflow.
 
 ---
 
