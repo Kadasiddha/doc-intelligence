@@ -7,6 +7,7 @@ from img2table.ocr import PaddleOCR as ImgTablePaddleOCR
 
 from app.Services.imageutil import PADDLE_INFERENCE_LOCK, downscale_for_paddle, temp_png_file
 from app.Services.ollamaservice import OllamaService
+from app.Services.ruled_text_tables import detect_ruled_text_tables
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +60,53 @@ class TableService:
                     ocr=self.table_ocr, borderless_tables=False,
                     implicit_rows=False, min_confidence=ocr_min_confidence,
                 )
-                mode = "bordered"
-                # Pass 2: borderless only as a fallback.
-                if not tables:
+                kept = self._filter_candidates(
+                    tables, "bordered", min_rows, min_cols, min_fill,
+                    borderless_min_rows, borderless_min_digits,
+                )
+                # Pass 2: borderless only as a fallback -- gated on whether
+                # anything from pass 1 actually survived filtering, not just
+                # whether img2table returned candidates. A pass can return a
+                # candidate that gets filtered out entirely (e.g. a false
+                # positive), and that must still fall through to the next
+                # pass rather than stop here with nothing kept.
+                if not kept:
                     tables = doc.extract_tables(
                         ocr=self.table_ocr, borderless_tables=True,
                         implicit_rows=True, min_confidence=ocr_min_confidence,
                     )
-                    mode = "borderless"
+                    kept = self._filter_candidates(
+                        tables, "borderless", min_rows, min_cols, min_fill,
+                        borderless_min_rows, borderless_min_digits,
+                    )
+                # Pass 3: ruled text-block tables -- thin horizontal rules only
+                # (no vertical grid lines), long wrapped multi-line prose per
+                # cell (booktabs-style academic tables). Passes 1-2 both need
+                # a line grid or short whitespace-aligned values, so they
+                # structurally cannot see this layout at all (confirmed: zero
+                # candidates, not just filtered ones) -- but the borderless
+                # pass commonly produces an unrelated false-positive instead
+                # (e.g. misreading wrapped prose as a garbled multi-row
+                # candidate), which pass 2's own filter correctly rejects.
+                # Gating on `kept` rather than raw `tables` is what lets this
+                # pass still run in that case -- see app/Services/ruled_text_tables.py.
+                if not kept:
+                    tables = detect_ruled_text_tables(
+                        img_path, self.table_ocr, min_confidence=ocr_min_confidence,
+                        min_cols=min_cols, min_rows=min_rows,
+                    )
+                    kept = self._filter_candidates(
+                        tables, "ruled_text", min_rows, min_cols, min_fill,
+                        borderless_min_rows, borderless_min_digits,
+                    )
             del doc
 
+        return kept
+
+    def _filter_candidates(
+        self, tables: list, mode: str, min_rows: int, min_cols: int, min_fill: float,
+        borderless_min_rows: int, borderless_min_digits: float,
+    ) -> list:
         kept = []
         for t in tables:
             ok, n_rows, n_cols, fill = _looks_like_table(t.df, min_rows, min_cols, min_fill)

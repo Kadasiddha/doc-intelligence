@@ -182,16 +182,20 @@ class AnalyticsService:
             ranked_keys = sorted(fused_scores, key=fused_scores.get, reverse=True)[:top_k]
             rows = [candidates[row_key] for row_key in ranked_keys]
 
-            snippets = [
-                {
+            snippets = []
+            for i, row in enumerate(rows):
+                snippet = {
                     "citation_number": i + 1,
                     "document_id": str(row.document_id),
                     "document_name": row.document_name,
                     "page_number": row.page_number,
+                    "source": "page" if hasattr(row, "page_markdown") else "table",
                     "text": _row_text(row),
                 }
-                for i, row in enumerate(rows)
-            ]
+                if snippet["source"] == "table":
+                    snippet["table_index"] = getattr(row, "table_index", None)
+                    snippet["record_index"] = getattr(row, "record_index", None)
+                snippets.append(snippet)
 
             answer = ollama_service.answer_grounded_question(question, snippets, history)
 

@@ -480,6 +480,7 @@ def render_chat_tab() -> None:
                 st.caption(
                     "  ·  ".join(
                         f"[{c['citation_number']}] {c['document_name']}, p.{c['page_number']}"
+                        + (f", table {c['table_index']}" if c.get("source") == "table" else "")
                         for c in message["citations"]
                     )
                 )
@@ -517,6 +518,7 @@ def render_chat_tab() -> None:
                 st.caption(
                     "  ·  ".join(
                         f"[{c['citation_number']}] {c['document_name']}, p.{c['page_number']}"
+                        + (f", table {c['table_index']}" if c.get("source") == "table" else "")
                         for c in citations
                     )
                 )
