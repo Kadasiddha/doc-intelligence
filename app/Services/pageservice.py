@@ -7,6 +7,7 @@ from app.DBModels.pagetable import PageTable
 from app.Services.ollamaservice import OllamaService
 from app.Services.tableservice import TableService
 from app.Services.imageutil import PADDLE_INFERENCE_LOCK, downscale_for_paddle, temp_png_file
+from app.Services.unlimitedocrservice import UnlimitedOCRService
 from app.Services.filetype import detect_filetype
 from app.Services.exceptions import (
     AlreadyInProgressError,
@@ -232,16 +233,32 @@ class PageService:
             text_ocr: PaddleOCR | None = None
 
             try:
+                native_texts = []
                 for index, page in enumerate(pages):
                     native_text = ""
                     if pdf is not None:
                         pdf_page = pdf[index]
                         native_text = pdf_page.get_textpage().get_text_range().strip()
                         pdf_page.close()
+                    native_texts.append(native_text)
 
+                scanned_indexes = [i for i, text in enumerate(native_texts) if not text]
+                unlimited_ocr = UnlimitedOCRService()
+                unlimited_texts = {}
+                if scanned_indexes and unlimited_ocr.enabled:
+                    parsed_pages = unlimited_ocr.extract_pages(
+                        [pages[i].page_png for i in scanned_indexes]
+                    )
+                    unlimited_texts = dict(zip(scanned_indexes, parsed_pages))
+
+                for index, page in enumerate(pages):
+                    native_text = native_texts[index]
                     if native_text:
                         text = native_text
                         method = "native"
+                    elif index in unlimited_texts:
+                        text = unlimited_texts[index]
+                        method = "ocr"
                     else:
                         if text_ocr is None:
                             with PADDLE_INFERENCE_LOCK:

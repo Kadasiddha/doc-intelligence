@@ -18,8 +18,8 @@ Currently, the project can:
 - Convert each PDF/image page into a high-resolution PNG image (for display in the UI).
 - Extract real markdown from each page — reads a PDF's native text layer directly
   when present (headings, bold, genuine tables, zero OCR misreads), and falls back
-  to local PaddleOCR only for pages with no text layer (scanned PDFs, JPEG/PNG
-  uploads) — no LLM call needed for this step either way.
+  to local PaddleOCR for pages with no text layer by default. Optionally routes
+  those pages through a separately hosted Baidu Unlimited-OCR 2 SGLang service.
 - Detect and extract structured tables per page (PaddleOCR + img2table), with a
   deterministic path for key/value layouts, an LLM-assisted path for everything
   else, and a validator that falls back to raw rows — flagged for review — rather
@@ -58,7 +58,7 @@ Generate High-Resolution PNG Images (PDF/Image only — for display in the UI)
       ▼
 Extract Markdown
   ├─ PDF/Image with a native text layer → read text directly (pypdfium2)
-  ├─ PDF/Image with no text layer (scanned) → PaddleOCR fallback
+  ├─ PDF/Image with no text layer (scanned) → PaddleOCR, or optional Unlimited-OCR service
   └─ Excel → direct conversion (sheet is already structured text)
       │
       ▼
@@ -76,8 +76,8 @@ Compute Embeddings (page markdown + table text, for hybrid search)
       ▼
 Search the corpus, or ask questions via grounded, cited Chat
 (hybrid full-text + vector search, fused with RRF, over both page markdown and
- extracted tables — the only LLM calls are table structuring, classification,
- and the Chat answer itself)
+ extracted tables — LLM calls power table structuring, classification and Chat;
+ optional Unlimited-OCR inference can also be enabled for scanned pages)
 ```
 
 ---
@@ -90,7 +90,7 @@ Framework	FastAPI
 Database	PostgreSQL
 ORM	SQLAlchemy
 PDF Processing	pypdfium2 (Apache-2.0 — chosen specifically to avoid pymupdf/pymupdf4llm's AGPL-3.0 licensing)
-OCR / Table Detection	PaddleOCR + img2table
+OCR / Table Detection	PaddleOCR + img2table; optional Unlimited-OCR 2 for markdown
 AI Runtime	Ollama
 Vector Search	pgvector
 Data Format	Markdown + structured JSON
@@ -243,6 +243,7 @@ This installs everything listed in `requirements.txt`:
   license to distribute)
 - `paddleocr` + `paddlepaddle` — OCR fallback (pages with no native text layer)
   and the OCR engine `img2table` uses for table detection
+- `httpx` — HTTP client for the optional Unlimited-OCR service
 - `img2table` — detects tables on the rendered page image (bordered pass,
   then a borderless fallback), independent of the text layer
 - `pandas` — table cleanup/reshaping before structuring
@@ -490,7 +491,7 @@ It runs in the background (the endpoint returns immediately and the actual work
 continues after the response is sent) mainly so a large document doesn't hold an
 HTTP connection open — in practice this step is now fast (a handful of seconds for
 a multi-page document, typically well under a second per page), since neither the
-native-text path nor the OCR-fallback path involves an LLM call. Poll
+native-text path nor the default PaddleOCR fallback involves an LLM call. Poll
 `GET /documents/{document_id}` or `GET /documents/{document_id}/pages` to watch
 progress and see the final result.
 
@@ -502,7 +503,8 @@ progress and see the final result.
   native text layer (most born-digital PDFs), `pypdfium2` reads the text
   directly — fast, zero OCR misreads, but plain text rather than structured
   markdown. For pages with no text layer (scanned PDFs, JPEG/PNG uploads), it
-  falls back to local PaddleOCR. No LLM call either way. Stores the markdown
+  falls back to local PaddleOCR by default (or optional Unlimited-OCR service).
+  Stores the markdown
   for each page as soon as that page finishes
   (visible via `GET .../pages` while still running), and computes an embedding for
   it (used by the Chat tab's hybrid search).
@@ -606,9 +608,15 @@ Both extraction steps run as background tasks, so a slow document doesn't
 block the HTTP request or the rest of the API, and progress is visible by
 polling. Markdown extraction is fast either way it resolves: the native-text
 path (most born-digital PDFs) does no OCR and no LLM call at all, and the
-OCR-fallback path (scanned PDFs, JPEG/PNG uploads) is local PaddleOCR, also
-with no LLM call — a multi-page document typically finishes in a few seconds
-total either way. Table extraction is considerably slower per page (PaddleOCR
+OCR-fallback path (scanned PDFs, JPEG/PNG uploads) uses local PaddleOCR by
+default. To use Baidu's Unlimited-OCR 2 instead, set `UNLIMITED_OCR_URL` to a
+separately hosted compatible SGLang server. It processes up to
+`UNLIMITED_OCR_BATCH_PAGES` scanned pages together (default 10); native PDF text
+continues to be extracted locally. The model is not bundled in this API because
+its documented serving setup requires a CUDA GPU and a separate SGLang stack.
+Set `UNLIMITED_OCR_API_KEY` if the endpoint uses bearer authentication. When the
+URL is unset, local PaddleOCR remains the fallback. Table extraction continues
+to use PaddleOCR + img2table and is considerably slower per page (PaddleOCR
 table detection plus, for non-key/value tables, an LLM-structuring call per
 table) — budget tens of seconds to a few minutes per page depending on how
 many tables a page has.
@@ -673,7 +681,7 @@ The application currently supports:
 - Uploading PDF, image, or Excel documents.
 - Splitting PDFs/images into individual pages; converting Excel sheets straight to markdown.
 - Generating high-resolution PNG images for each PDF/image page (for display in the UI).
-- Extracting real markdown from each page — native PDF text layer when present (`pypdfium2`), local PaddleOCR fallback otherwise — no LLM call for this step either way.
+- Extracting markdown from each page — native PDF text layer when present (`pypdfium2`), local PaddleOCR fallback by default, or optional Unlimited-OCR service.
 - Detecting and structuring tables per page (PaddleOCR + img2table), with a
   deterministic key/value path, an LLM-structuring path with validation against
   the source cells, and a safe raw-rows fallback flagged for review.
