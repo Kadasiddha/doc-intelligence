@@ -3,7 +3,7 @@ import io
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Response, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -15,7 +15,7 @@ from app.DBModels import Base
 from app.Services.documentservice import DocumentService
 from app.Services.pageservice import PageService
 from app.Services.analyticsservice import AnalyticsService
-from app.Services.background import run_pipeline_step
+from app.Services.background import PipelineQueueError, enqueue_pipeline_step
 from app.Services.exceptions import (
     AlreadyInProgressError,
     InvalidPipelineStateError,
@@ -152,7 +152,7 @@ def get_page_image(document_id: UUID, page_number: int):
 
 
 @app.post("/documents/{document_id}/markdown", status_code=202)
-def extract_markdown(document_id: UUID, background_tasks: BackgroundTasks):
+def extract_markdown(document_id: UUID):
     page_service = PageService()
     try:
         page_service.start_markdown_extraction(document_id)
@@ -161,20 +161,19 @@ def extract_markdown(document_id: UUID, background_tasks: BackgroundTasks):
     except ValueError as ex:
         raise not_found(ex)
 
-    background_tasks.add_task(
-        run_pipeline_step,
-        document_id,
-        "MARKDOWN_EXTRACTION_FAILED",
-        lambda: page_service.extract_markdown(document_id),
-    )
+    try:
+        job_id = enqueue_pipeline_step(document_id, "markdown")
+    except PipelineQueueError as ex:
+        raise HTTPException(status_code=503, detail=str(ex)) from ex
     return {
         "document_id": document_id,
+        "job_id": job_id,
         "process_stage": "MARKDOWN_EXTRACTION_IN_PROGRESS"
     }
 
 
 @app.post("/documents/{document_id}/tables", status_code=202)
-def extract_tables(document_id: UUID, background_tasks: BackgroundTasks):
+def extract_tables(document_id: UUID):
     page_service = PageService()
     try:
         page_service.start_table_extraction(document_id)
@@ -185,14 +184,13 @@ def extract_tables(document_id: UUID, background_tasks: BackgroundTasks):
     except ValueError as ex:
         raise not_found(ex)
 
-    background_tasks.add_task(
-        run_pipeline_step,
-        document_id,
-        "TABLES_EXTRACTION_FAILED",
-        lambda: page_service.extract_tables(document_id),
-    )
+    try:
+        job_id = enqueue_pipeline_step(document_id, "tables")
+    except PipelineQueueError as ex:
+        raise HTTPException(status_code=503, detail=str(ex)) from ex
     return {
         "document_id": document_id,
+        "job_id": job_id,
         "process_stage": "TABLES_EXTRACTION_IN_PROGRESS"
     }
 

@@ -19,7 +19,8 @@ Currently, the project can:
 - Extract real markdown from each page — reads a PDF's native text layer directly
   when present (headings, bold, genuine tables, zero OCR misreads), and falls back
   to local PaddleOCR for pages with no text layer by default. Optionally routes
-  those pages through a separately hosted Baidu Unlimited-OCR 2 SGLang service.
+  those pages through the optional project-hosted Unlimited-OCR runtime or a
+  compatible separately hosted SGLang service.
 - Detect and extract structured tables per page (PaddleOCR + img2table), with a
   deterministic path for key/value layouts, an LLM-assisted path for everything
   else, and a validator that falls back to raw rows — flagged for review — rather
@@ -110,6 +111,7 @@ AI-Document-Intelligence-API/
 │   ├── static/           # Dashboard HTML
 │   └── main.py           # FastAPI application
 │
+├── ocr_host/             # Optional project-hosted Unlimited-OCR runtime
 ├── docs/
 ├── Dockerfile
 ├── docker-compose.yml
@@ -138,6 +140,8 @@ Before running this project, make sure the following software is installed on yo
 - Ollama — developed and tested against `ollama version 0.32.13`; any reasonably
   recent version that supports the `qwen2.5:7b-instruct` and `nomic-embed-text` model
   families should work.
+- Redis — Docker Compose starts it automatically; manual API/worker runs need a
+  Redis server for durable pipeline jobs.
 
 > **Known issue — PaddleOCR crashes inside Docker on Apple Silicon.** PaddleOCR's
 > CPU inference engine reliably segfaults when run inside Docker Desktop's
@@ -172,7 +176,7 @@ If any of the commands above fail, install the missing software before continuin
 
 > **Note:** I developed and tested this project on **macOS**, so the commands below are for macOS.
 
-You can run the project either with Docker (Postgres + the app are containerized, Ollama stays native on your machine) or fully manually. Either way, Ollama must be installed and running natively on the host — it's not containerized, so it keeps GPU/Metal acceleration.
+You can run the project either with Docker (Postgres, Redis, the API, and a worker are containerized; Ollama stays native on your machine) or fully manually. Either way, Ollama must be installed and running natively on the host — it's not containerized, so it keeps GPU/Metal acceleration.
 
 ## Option A: Run with Docker
 
@@ -187,7 +191,58 @@ You can run the project either with Docker (Postgres + the app are containerized
 docker compose up --build
 ```
 
-This starts Postgres, pulls the required Ollama model (`OLLAMA_MODEL` in `.env`, default `qwen2.5:7b-instruct`) into your host Ollama if it isn't already present, creates the database tables automatically, and starts the API at `http://127.0.0.1:8000/docs`.
+This starts Postgres, Redis, the API, and a single pipeline worker; pulls the
+required Ollama model (`OLLAMA_MODEL` in `.env`, default `qwen2.5:7b-instruct`)
+into your host Ollama if it isn't already present; and starts the API at
+`http://127.0.0.1:8000/docs`.
+
+### Optional: host Unlimited-OCR in this project
+
+The `unlimited-ocr` Compose profile runs the model server from this repository.
+It downloads Baidu's approximately 6.87 GB model weights on first startup and
+caches them in a Docker volume. This profile uses experimental CPU inference;
+it can be very slow or exceed available memory. To enable it, set this in `.env`:
+
+```text
+UNLIMITED_OCR_URL=http://unlimited-ocr:10000
+```
+
+Then start the profile:
+
+```bash
+docker compose --profile unlimited-ocr up --build
+```
+
+Wait for `unlimited-ocr` to become healthy (`docker compose ps`) before
+submitting scanned documents; the first download and model load can take a
+while.
+
+The native host server automatically selects CUDA, Apple MPS, or CPU when
+those devices are available to its PyTorch runtime. The optional Compose
+container runs on CPU. **Docker on macOS cannot pass Apple MPS into a Linux
+container**, so for MPS on a Mac, run the model server natively (below) and
+point the Dockerized API to `http://host.docker.internal:10000`. The runtime applies a guarded,
+two-line compatibility patch to the pinned upstream Transformers code to
+replace hard-coded CUDA image-mask transfers. CPU/MPS inference is experimental:
+Baidu documents and tests CUDA, and other model operations or memory limits
+may still prevent inference on a given device. If it fails, leave the OCR URL
+unset to use local PaddleOCR, or use a compatible hosted SGLang server.
+
+To run the model server natively (Python 3.10 recommended), create a separate
+environment from the API dependencies:
+
+```bash
+python3.10 -m venv .ocr-venv
+source .ocr-venv/bin/activate
+pip install -r ocr_host/requirements.txt
+UNLIMITED_OCR_DEVICE=auto uvicorn ocr_host.server:app --host 127.0.0.1 --port 10000
+```
+
+For a native API process, set `UNLIMITED_OCR_URL=http://127.0.0.1:10000`.
+When the API runs in Docker and the model server runs on the host, use
+`UNLIMITED_OCR_URL=http://host.docker.internal:10000`. The first server startup
+downloads model code and weights; it can take a while and needs several GB of
+free disk space.
 
 ---
 
@@ -243,7 +298,8 @@ This installs everything listed in `requirements.txt`:
   license to distribute)
 - `paddleocr` + `paddlepaddle` — OCR fallback (pages with no native text layer)
   and the OCR engine `img2table` uses for table detection
-- `httpx` — HTTP client for the optional Unlimited-OCR service
+- `httpx` — HTTP client for Unlimited-OCR
+- `celery[redis]` — durable background jobs and retries
 - `img2table` — detects tables on the rendered page image (bordered pass,
   then a borderless fallback), independent of the text layer
 - `pandas` — table cleanup/reshaping before structuring
@@ -277,7 +333,7 @@ since it sidesteps the PaddleOCR-in-Docker issue above while still avoiding a
 native Postgres/pgvector install):
 
 ```bash
-docker compose up -d db   # publishes 5432:5432 so the native app can reach it
+docker compose up -d db redis   # publishes Postgres; Redis backs the job queue
 ```
 
 Otherwise, for a native install:
@@ -297,6 +353,8 @@ DB_USER=postgres
 DB_PASSWORD=postgres
 DB_BASEURL=localhost:5432
 DB_NAME=doc_intelligence
+CELERY_BROKER_URL=redis://localhost:6379/0
+CELERY_RESULT_BACKEND=redis://localhost:6379/1
 OLLAMA_HOST=http://localhost:11434
 OLLAMA_MODEL=qwen2.5:7b-instruct
 EMBEDDING_MODEL=nomic-embed-text
@@ -327,10 +385,15 @@ ollama list
 
 ## 6. Start the Application
 
-Start the FastAPI server.
+Start the FastAPI server and, in a second terminal, its Redis-backed worker.
+Redis must be running.
 
 ```bash
 uvicorn app.main:app --reload
+```
+
+```bash
+celery -A app.Services.background.celery_app worker --loglevel=INFO --concurrency=1
 ```
 
 Once the server starts successfully, open the Swagger UI in your browser.
@@ -575,7 +638,9 @@ A few read-only endpoints exist so processing results can be inspected without q
 - **GET** `/documents` — list all documents, including `process_note` (diagnostic
   detail for failed background steps), `document_type`, and `needs_review`.
 - **GET** `/documents/{document_id}` — a single document's metadata and status. This
-  is the endpoint to poll after triggering markdown or table extraction.
+  is the endpoint to poll after triggering markdown or table extraction. The
+  `202` response includes a `job_id`; Redis retains queued work across API/worker
+  restarts and failed work is retried up to two times.
 - **GET** `/documents/{document_id}/pages` — a document's pages and their markdown.
   While extraction is running in the background, this reflects progress
   page-by-page; includes `extraction_method` (`native`/`ocr`) and `needs_review`.
@@ -604,19 +669,21 @@ A few read-only endpoints exist so processing results can be inspected without q
 
 ## A note on throughput
 
-Both extraction steps run as background tasks, so a slow document doesn't
-block the HTTP request or the rest of the API, and progress is visible by
-polling. Markdown extraction is fast either way it resolves: the native-text
+Both extraction steps run as Redis-backed Celery jobs, so a slow document
+doesn't block the HTTP request or the rest of the API. Queued jobs survive
+worker restarts, failed jobs retry twice, and progress is visible by polling.
+Markdown extraction is fast either way it resolves: the native-text
 path (most born-digital PDFs) does no OCR and no LLM call at all, and the
 OCR-fallback path (scanned PDFs, JPEG/PNG uploads) uses local PaddleOCR by
-default. To use Baidu's Unlimited-OCR 2 instead, set `UNLIMITED_OCR_URL` to a
-separately hosted compatible SGLang server. It processes up to
+default. To use Baidu's Unlimited-OCR 2 instead, set `UNLIMITED_OCR_URL` to the
+project-hosted profile or a compatible OpenAI-style SGLang server. It processes up to
 `UNLIMITED_OCR_BATCH_PAGES` scanned pages together (default 10); native PDF text
-continues to be extracted locally. The model is not bundled in this API because
-its documented serving setup requires a CUDA GPU and a separate SGLang stack.
-Set `UNLIMITED_OCR_API_KEY` if the endpoint uses bearer authentication. When the
-URL is unset, local PaddleOCR remains the fallback. Table extraction continues
-to use PaddleOCR + img2table and is considerably slower per page (PaddleOCR
+continues to be extracted locally. The model is not bundled in the API
+container because the upstream optimized serving setup uses CUDA/SGLang; the
+included Transformers server is an experimental, project-managed alternative
+for hosts with PyTorch CPU/MPS/CUDA support. When the URL is unset, local
+PaddleOCR remains the fallback. Table extraction continues to use PaddleOCR +
+img2table and is considerably slower per page (PaddleOCR
 table detection plus, for non-key/value tables, an LLM-structuring call per
 table) — budget tens of seconds to a few minutes per page depending on how
 many tables a page has.
