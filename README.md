@@ -1,5 +1,7 @@
 # Document Intelligence API
 
+[![CI](https://github.com/Kadasiddha/doc-intelligence/actions/workflows/ci.yml/badge.svg)](https://github.com/Kadasiddha/doc-intelligence/actions/workflows/ci.yml)
+
 An end-to-end Intelligent Document Processing (IDP) backend. It takes PDFs,
 scans, images and Excel files; extracts markdown and validated structured
 tables; and serves hybrid search and grounded, cited Q&A over the results.
@@ -148,7 +150,6 @@ pytest tests ocr_host/tests
 
 ## Roadmap to production
 
-- CI (lint, tests, image build) on every push
 - Alembic migrations; API-key/JWT auth; tenant isolation (`tenant_id` on all records)
 - LLM provider interface (Ollama / hosted APIs) behind one contract
 - Evaluation harness: OCR character error rate, table-extraction F1, and RAG
